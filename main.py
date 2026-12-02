@@ -11,9 +11,9 @@ reverses, and the US morning carries most of the day's trend):
   above their slow EMA).
 - Sizing is volatility-scaled (120-bar realized vol, reference 4 bps), capped
   at 48% of equity and by pool depth so one fill's impact stays small. Entries
-  are staged: 60% now, the rest 6 bars later if the trend still holds, plus
+  are staged: half now, the rest 6 bars later if the trend still holds, plus
   small pyramid adds while a position is winning.
-- Exits: score below -12 bps, a 1.0% hard stop, a trailing stop (armed at
+- Exits: score below -8 bps, a 0.7% hard stop, a trailing stop (armed at
   +0.6%, trails 0.4% under the peak close), a giveback guard, a stale-trade
   exit, and a 70 bps adverse 30-bar move exit. A losing exit cools the symbol
   down for 70 bars so the bot stops re-buying local tops in a fade.
@@ -21,6 +21,11 @@ reverses, and the US morning carries most of the day's trend):
   the trailing stop tightens, because the dev day's afternoon faded; the race
   window shares the same UTC alignment.
 - A drawdown brake halves new size past 3% drawdown and stops entries past 6%.
+- A deep-dip sleeve (NVDAX/TSLAX) buys only a paused fall of >=160 bps from
+  the 120-bar high with a non-broken score that the trend sleeve would not
+  take anyway (score below the entry bar) — it must never pre-empt a trend
+  entry. An activity floor relaxes the entry bar late in the day if the fill
+  pace falls behind a 26-trade pace, protecting the 20-trade race bar.
 
 Standard library only, deterministic: no wall clock (bar time comes from the
 batch), no randomness, no files. The vendored SDK shim speaks the protocol.
@@ -40,17 +45,17 @@ MOM_W = 0.6
 WARMUP = 110
 CHECK_EVERY = 3
 ENTRY_SCORE = 26.0
-EXIT_SCORE = -12.0
+EXIT_SCORE = -8.0
 FALLING_EXTRA = 20.0
 MIN_BREADTH = 2
 MAX_POS = 3
-BASE_W = 0.6
+BASE_W = 0.55
 VOL_REF = 4.0
 MAX_W = 0.48
 RANK_DECAY = 0.7
-TRANCHE1 = 0.6
+TRANCHE1 = 0.5
 TRANCHE_GAP = 6
-STOP = 0.010
+STOP = 0.007
 TRAIL_ARM = 0.006
 TRAIL = 0.004
 GIVEBACK_ARM = 0.008
@@ -72,21 +77,22 @@ DD2 = 0.06
 MAX_SLIPPAGE_BPS = 250
 MIN_BUY_USD = 20.0
 IMPACT_CAP_BPS = 8.0
-# deep-dip sleeve (NVDAX/TSLAX only): buy a paused fall of >=120 bps from the
-# 120-bar high while the trend score is not broken; quick take-profit.
-DIP_W = 0.25
-DIP_DEPTH = 100.0
+# deep-dip sleeve (NVDAX/TSLAX only): buy a paused fall of >=160 bps from the
+# 120-bar high while the trend score is not broken AND below the trend entry
+# bar (never pre-empt a trend entry); quick take-profit.
+DIP_W = 0.20
+DIP_DEPTH = 160.0
 DIP_PAUSE_BPS = 8.0
-DIP_MIN_SCORE = -30.0
+DIP_MIN_SCORE = -10.0
 DIP_TP = 0.0055
 DIP_STOP = 0.006
 DIP_MAX_HOLD = 45
 DIP_KILL_SCORE = -70.0
 # activity floor: the race bar needs >=20 filled trades. If the fill pace
-# falls behind a 24-trade window pace late in the day, relax the entry bar a
+# falls behind a 26-trade window pace late in the day, relax the entry bar a
 # little so a quiet race day still clears the bar.
 TOTAL_BARS = 1440
-PACE_TRADES = 24
+PACE_TRADES = 26
 
 
 class Bot:
@@ -180,9 +186,9 @@ class Bot:
         if seq > 700:
             pace = PACE_TRADES * seq / TOTAL_BARS
             if self.fills < pace - 2:
-                entry_req -= 8.0
+                entry_req -= 10.0
             if seq > 1100 and self.fills < 16:
-                entry_req -= 6.0
+                entry_req -= 8.0
         trail = TRAIL * (PM_TRAIL_FRAC if afternoon else 1.0)
         orders = []
         # exits first, every bar
@@ -247,6 +253,8 @@ class Bot:
                     continue
                 if scores[s] < DIP_MIN_SCORE:
                     continue
+                if scores[s] >= entry_req:
+                    continue  # trend sleeve would take it; never pre-empt
                 if cl[-1] < min(cl[-6:-1]) * (1.0 - DIP_PAUSE_BPS / 1e4):
                     continue
                 want = int(DIP_W * equity * brake)
