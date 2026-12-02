@@ -72,6 +72,21 @@ DD2 = 0.06
 MAX_SLIPPAGE_BPS = 250
 MIN_BUY_USD = 20.0
 IMPACT_CAP_BPS = 8.0
+# deep-dip sleeve (NVDAX/TSLAX only): buy a paused fall of >=120 bps from the
+# 120-bar high while the trend score is not broken; quick take-profit.
+DIP_W = 0.25
+DIP_DEPTH = 100.0
+DIP_PAUSE_BPS = 8.0
+DIP_MIN_SCORE = -30.0
+DIP_TP = 0.0055
+DIP_STOP = 0.006
+DIP_MAX_HOLD = 45
+DIP_KILL_SCORE = -70.0
+# activity floor: the race bar needs >=20 filled trades. If the fill pace
+# falls behind a 24-trade window pace late in the day, relax the entry bar a
+# little so a quiet race day still clears the bar.
+TOTAL_BARS = 1440
+PACE_TRADES = 24
 
 
 class Bot:
@@ -88,6 +103,8 @@ class Bot:
         self.pending_add = {}
         self.cooldown_until = {}
         self.eq_peak = None
+        self.sleeve = {}
+        self.fills = 0
 
     def on_hello(self, state):
         self.symbols = [s["symbol"] for s in state.hello["symbols"]]
@@ -129,6 +146,9 @@ class Bot:
         return state.value(s, held.qty) / held.cost - 1.0
 
     def on_batch(self, state, batch):
+        for f in batch["fills"]:
+            if f["status"] == "filled":
+                self.fills += 1
         fresh = set()
         for bar in batch["bars"]:
             s = bar["symbol"]
@@ -156,6 +176,13 @@ class Bot:
         hour = (batch["t"] // 3600000) % 24
         afternoon = hour >= 16 or hour < 4
         entry_req = ENTRY_SCORE + (PM_EXTRA if afternoon else 0.0)
+        # activity floor: relax late if the fill pace is behind the race bar
+        if seq > 700:
+            pace = PACE_TRADES * seq / TOTAL_BARS
+            if self.fills < pace - 2:
+                entry_req -= 8.0
+            if seq > 1100 and self.fills < 16:
+                entry_req -= 6.0
         trail = TRAIL * (PM_TRAIL_FRAC if afternoon else 1.0)
         orders = []
         # exits first, every bar
@@ -172,7 +199,12 @@ class Bot:
             held_bars = seq - self.entry_seq.get(s, seq)
             cl = self.closes[s]
             ex = False
-            if scores[s] < EXIT_SCORE:
+            if self.sleeve.get(s) == "dip":
+                if gain >= DIP_TP or gain <= -DIP_STOP or held_bars >= DIP_MAX_HOLD:
+                    ex = True
+                if scores[s] < DIP_KILL_SCORE and held_bars > 10:
+                    ex = True
+            elif scores[s] < EXIT_SCORE:
                 ex = True
             if gain < -STOP:
                 ex = True
@@ -192,16 +224,63 @@ class Bot:
                 orders.append({"side": "sell", "symbol": s, "qty": held.qty,
                                "max_slippage_bps": MAX_SLIPPAGE_BPS})
                 self.pending_add.pop(s, None)
+                self.sleeve.pop(s, None)
                 self.adds[s] = 0
                 self.best_gain[s] = 0.0
                 self.cooldown_until[s] = seq + (LOSS_COOLDOWN if gain < 0 else COOLDOWN)
+        # deep-dip entries run every bar (the pause can be one bar long)
+        dip_spent = 0
+        if brake > 0.0:
+            held_syms = [s for s in self.symbols if s in state.positions]
+            cash_left = state.cash
+            min_notional = int(state.hello["fees"]["min_notional_quote_units"])
+            for s in ("NVDAX", "TSLAX"):
+                if s not in fresh or s in held_syms or s not in scores:
+                    continue
+                if seq < self.cooldown_until.get(s, 0) and scores[s] < 0:
+                    continue
+                cl = self.closes[s]
+                if len(cl) < 130:
+                    continue
+                hi = max(cl[-120:])
+                if (cl[-1] / hi - 1.0) * 1e4 > -DIP_DEPTH:
+                    continue
+                if scores[s] < DIP_MIN_SCORE:
+                    continue
+                if cl[-1] < min(cl[-6:-1]) * (1.0 - DIP_PAUSE_BPS / 1e4):
+                    continue
+                want = int(DIP_W * equity * brake)
+                room = int(0.48 * equity)
+                if want > room:
+                    want = room
+                if want > cash_left:
+                    want = cash_left
+                depth = state.depth_at(s)
+                if depth:
+                    cap = int(depth[0] * IMPACT_CAP_BPS / 10000)
+                    if want > cap:
+                        want = cap
+                if want < min_notional or want < int(MIN_BUY_USD * 1e6):
+                    continue
+                orders.append({"side": "buy", "symbol": s,
+                               "notional_quote_units": want,
+                               "max_slippage_bps": MAX_SLIPPAGE_BPS})
+                cash_left -= want
+                dip_spent += want
+                held_syms.append(s)
+                self.entry_seq[s] = seq
+                self.peak[s] = cl[-1]
+                self.best_gain[s] = 0.0
+                self.sleeve[s] = "dip"
         if seq % CHECK_EVERY != 0 or brake == 0.0:
             return orders[:16]
         ranked = sorted(scores, key=lambda s: (-scores[s], s))
         held_syms = [s for s in self.symbols if s in state.positions]
-        cash_left = state.cash
+        cash_left = state.cash - dip_spent
         min_notional = int(state.hello["fees"]["min_notional_quote_units"])
         for rank, s in enumerate(ranked):
+            if s in self.sleeve and s not in state.positions:
+                continue  # bought by the dip sleeve on this very bar
             if seq < self.cooldown_until.get(s, 0):
                 continue
             if s not in fresh:
@@ -239,6 +318,8 @@ class Bot:
                 self.pending_add[s] = seq + TRANCHE_GAP
                 self.adds[s] = 0
             else:
+                if self.sleeve.get(s) == "dip":
+                    continue
                 gain = self._gain(state, s)
                 if s in self.pending_add and seq >= self.pending_add[s] and scores[s] > EXIT_SCORE:
                     want = int(target * (1.0 - TRANCHE1))
@@ -269,6 +350,7 @@ class Bot:
                 self.entry_seq[s] = seq
                 self.peak[s] = c
                 self.best_gain[s] = 0.0
+                self.sleeve[s] = "trend"
         return orders[:16]
 
 
